@@ -7,7 +7,7 @@
     uang_saku: { label: "Uang Saku", className: "uang_saku" },
   };
   const SIGNATURE_LABELS = ["tanda_tangan", "tanda_tangan_daftar_hadir", "tanda_tangan_suvenir", "tanda_tangan_uang_saku"];
-  const participantsKey = (id) => `sosialisasi.participants.${encodeURIComponent(id)}`;
+  const HIDE_PRINT_UANG_SAKU_KEYS = new Set(["nama_bank", "nomor_rekening", "nama_rekening"]);
   const content = document.querySelector("#results-content");
   const unavailable = document.querySelector("#results-unavailable");
   const tabs = document.querySelector("#list-tabs");
@@ -18,18 +18,36 @@
   const search = document.querySelector("#participant-search");
   const ktpDialog = document.querySelector("#ktp-dialog");
   const ktpImage = document.querySelector("#ktp-dialog-image");
+  const downloadKtpButton = document.querySelector("#download-ktp-button");
   const issuedDate = document.querySelector("#issued-date");
   const activeListTitle = document.querySelector("#active-list-title");
+  const statusButton = document.querySelector("#activity-status-button");
+  const statusDialog = document.querySelector("#activity-status-dialog");
+  const statusNotice = document.querySelector("#activity-status-notice");
+
+  let pendingStatus = "";
+  let statusNoticeTimer;
   let activity;
   let activityParticipants = [];
   let activeList = "";
   let columns = [];
   let sortKey = "";
   let sortDirection = 1;
+  let currentKtpSrc = "";
+  let currentKtpFilename = "KTP_Peserta.jpg";
+  let isPrinting = false;
+  let lastDataFingerprint = "";
+  let pollTimer = null;
 
-  function readJson(key, fallback) {
-    const raw = localStorage.getItem(key);
-    return raw === null ? fallback : JSON.parse(raw);
+  function getStoredRole() {
+    const role = localStorage.getItem("role") || sessionStorage.getItem("role");
+    if (role) {
+      try {
+        localStorage.setItem("role", role);
+        sessionStorage.setItem("role", role);
+      } catch (_) {}
+    }
+    return role;
   }
 
   function slugify(value) {
@@ -48,6 +66,16 @@
         month: "long",
         year: "numeric",
       }).format(date);
+  }
+
+  function formatRupiah(value) {
+    const num = Number(value);
+    if (!Number.isFinite(num) || value === "" || value === null) return String(value ?? "");
+    return new Intl.NumberFormat("id-ID", {
+      style: "currency",
+      currency: "IDR",
+      maximumFractionDigits: 0,
+    }).format(num);
   }
 
   function getColumnInfo(column) {
@@ -95,15 +123,109 @@
     return result;
   }
 
-  function getParticipantsForActivity(id) {
-    const scoped = readJson(participantsKey(id), []);
-    if (!Array.isArray(scoped)) throw new TypeError("Format data peserta kegiatan tidak valid.");
-    const legacy = readJson("sosialisasi.participantData", null);
-    if (legacy && typeof legacy === "object" && String(legacy.eventId) === id
-      && !scoped.some((participant) => participant?.id === legacy.id)) {
-      scoped.push(legacy);
+  function shouldHideOnPrint(column) {
+    return activeList === "uang_saku" && HIDE_PRINT_UANG_SAKU_KEYS.has(column.fallbackKey);
+  }
+
+  function applyColumnWidths() {
+    const colElements = [...tableColumns.querySelectorAll("col")];
+    if (!colElements.length) return;
+
+    const weights = columns.map((column) => {
+      if (isPrinting && shouldHideOnPrint(column)) return 0;
+      if (column.number) return 4;
+      if (column.signature) return 22;
+      switch (column.fallbackKey) {
+        case "nama": return 24;
+        case "instansi": return 20;
+        case "desa": return 14;
+        case "kecamatan": return 16;
+        case "whatsapp": return 19;
+        default: return 17;
+      }
+    });
+
+    const totalWeight = weights.reduce((sum, w) => sum + w, 0) || 1;
+    colElements.forEach((col, index) => {
+      col.style.width = weights[index] === 0
+        ? "0px"
+        : `${((weights[index] / totalWeight) * 100).toFixed(4)}%`;
+    });
+  }
+
+  function renderActivityStatusControl() {
+    if (!activity) return;
+    if (activity.status === "aktif" || activity.status === "active") {
+      statusButton.textContent = "Akhiri Kegiatan";
+      statusButton.dataset.status = "selesai";
+      statusButton.hidden = false;
+    } else if (activity.status === "selesai" || activity.status === "ended") {
+      statusButton.textContent = "Aktifkan Kembali";
+      statusButton.dataset.status = "aktif";
+      statusButton.hidden = false;
+    } else {
+      statusButton.hidden = true;
     }
-    return scoped.filter((participant) => participant && String(participant.eventId) === id);
+  }
+
+  function showStatusNotice(message, isError = false) {
+    window.clearTimeout(statusNoticeTimer);
+    statusNotice.textContent = message;
+    statusNotice.classList.toggle("is-error", isError);
+    statusNotice.hidden = false;
+    statusNoticeTimer = window.setTimeout(() => {
+      statusNotice.hidden = true;
+      statusNotice.textContent = "";
+    }, 5000);
+  }
+
+  function openStatusConfirmation() {
+    pendingStatus = statusButton.dataset.status;
+    const ending = pendingStatus === "selesai";
+    document.querySelector("#activity-status-title").textContent = ending
+      ? "Akhiri Kegiatan"
+      : "Aktifkan Kembali Kegiatan";
+    document.querySelector("#activity-status-message").textContent = ending
+      ? "Apakah Anda yakin ingin mengakhiri kegiatan ini? Peserta tidak akan dapat mengisi formulir kegiatan setelah kegiatan diakhiri."
+      : "Apakah Anda yakin ingin mengaktifkan kembali kegiatan ini? Peserta dapat mengisi formulir selama kegiatan aktif.";
+    document.querySelector("#confirm-activity-status").textContent = ending
+      ? "Ya, Akhiri Kegiatan"
+      : "Ya, Aktifkan Kembali";
+    statusDialog.showModal();
+  }
+
+  async function saveActivityStatus() {
+    const confirmBtn = document.querySelector("#confirm-activity-status");
+    confirmBtn.disabled = true;
+    try {
+      const response = await fetch("api/ubah-status-kegiatan.php", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          id: Number(activity.id),
+          status: pendingStatus,
+        }),
+      });
+      const result = await response.json();
+      if (!response.ok || result.status !== "success") {
+        throw new Error(result.message || "Status kegiatan tidak dapat diperbarui.");
+      }
+
+      activity.status = result.new_status;
+      renderActivityStatusControl();
+      showStatusNotice(result.new_status === "selesai"
+        ? "Kegiatan berhasil diakhiri."
+        : "Kegiatan berhasil diaktifkan kembali.");
+      statusDialog.close();
+    } catch (error) {
+      console.error("Status kegiatan tidak dapat diperbarui.", error);
+      showStatusNotice(error.message || "Status kegiatan tidak dapat diperbarui.", true);
+      statusDialog.close();
+    } finally {
+      pendingStatus = "";
+      confirmBtn.disabled = false;
+    }
   }
 
   function renderEventInfo() {
@@ -118,6 +240,7 @@
       document.querySelector("#event-address").textContent = address;
       document.querySelector("#address-row").hidden = false;
     }
+
     activeListTitle.textContent = LISTS[activeList].label.toLocaleUpperCase("id");
     document.querySelector("#print-results").textContent = `Cetak ${LISTS[activeList].label}`;
     issuedDate.textContent = "Tanggal dikeluarkan :";
@@ -176,36 +299,30 @@
     return true;
   }
 
+  function isValidKtpSource(ktp) {
+    if (typeof ktp !== "string" || !ktp.trim()) return false;
+    return /^data:image\/(?:png|jpeg);base64,/i.test(ktp) || /^uploads\/ktp\/[a-zA-Z0-9._-]+$/.test(ktp);
+  }
+
   function renderTable() {
     columns = getColumnsForList(activeList);
     activeListTitle.textContent = LISTS[activeList].label.toLocaleUpperCase("id");
 
     tableHead.replaceChildren();
     tableColumns.replaceChildren();
-    const widthWeights = columns.map((column) => {
-      if (column.number) return 4;
-      if (column.signature) return 17;
-      switch (column.fallbackKey) {
-        case "nama": return 24;
-        case "instansi": return 20;
-        case "desa": return 14;
-        case "kecamatan": return 16;
-        case "whatsapp": return 20;
-        default: return 17;
-      }
-    });
-    const totalWeight = widthWeights.reduce((total, weight) => total + weight, 0);
-    columns.forEach((column, index) => {
+    columns.forEach((column) => {
       const col = document.createElement("col");
-      col.style.width = `${((widthWeights[index] / totalWeight) * 100).toFixed(2)}%`;
+      if (shouldHideOnPrint(column)) col.classList.add("hide-on-print");
       tableColumns.append(col);
     });
+    applyColumnWidths();
 
     const headerRow = document.createElement("tr");
     columns.forEach((column) => {
       const th = document.createElement("th");
       th.scope = "col";
       th.textContent = column.number ? "NO" : column.label;
+      if (shouldHideOnPrint(column)) th.classList.add("hide-on-print");
       if (!column.number && !column.signature) {
         th.dataset.sortKey = column.key;
         th.tabIndex = 0;
@@ -226,6 +343,7 @@
         || columns.find((column) => !column.number);
       columns.forEach((column) => {
         const cell = document.createElement("td");
+        if (shouldHideOnPrint(column)) cell.classList.add("hide-on-print");
         if (column.number) {
           cell.textContent = String(index + 1);
         } else if (column.signature) {
@@ -233,17 +351,30 @@
             cell.textContent = "—";
           }
         } else {
-          const value = String(getCellValue(participant, column) ?? "");
+          const rawVal = getCellValue(participant, column);
+          const value = column.fallbackKey === "nominal_uang_saku" && rawVal !== ""
+            ? formatRupiah(rawVal)
+            : String(rawVal ?? "");
           cell.textContent = value || "—";
         }
-        if (ktpColumn?.key === column.key && typeof participant.ktp === "string"
-            && /^data:image\/(?:png|jpeg);base64,/i.test(participant.ktp)) {
+        if (ktpColumn?.key === column.key && isValidKtpSource(participant.ktp)) {
           const ktpButton = document.createElement("button");
           ktpButton.type = "button";
           ktpButton.className = "results-ktp-button";
           ktpButton.textContent = "Lihat KTP";
           ktpButton.addEventListener("click", () => {
-            ktpImage.src = participant.ktp;
+            const rawName = String(participant.data?.nama || "Peserta").trim();
+            const safeName = rawName.replace(/[^a-zA-Z0-9]+/g, "_").replace(/^_|_$/g, "") || "Peserta";
+            const extMatch = participant.ktp.match(/\.([a-zA-Z0-9]+)$/) || participant.ktp.match(/^data:image\/([a-zA-Z0-9]+);/);
+            const ext = extMatch ? extMatch[1].toLowerCase().replace("jpeg", "jpg") : "jpg";
+
+            currentKtpSrc = participant.ktp;
+            currentKtpFilename = `KTP_${safeName}.${ext}`;
+            ktpImage.src = currentKtpSrc;
+            if (downloadKtpButton) {
+              downloadKtpButton.href = currentKtpSrc;
+              downloadKtpButton.download = currentKtpFilename;
+            }
             ktpDialog.showModal();
           });
           cell.append(document.createElement("br"), ktpButton);
@@ -252,17 +383,20 @@
       });
       tableBody.append(row);
     });
+
     const blankRowCount = Math.max(0, 10 - visible.length);
     for (let index = 0; index < blankRowCount; index += 1) {
       const row = document.createElement("tr");
       row.className = "blank-row sheet-blank-row";
       columns.forEach((column) => {
         const cell = document.createElement("td");
+        if (shouldHideOnPrint(column)) cell.classList.add("hide-on-print");
         if (column.number) cell.textContent = String(visible.length + index + 1);
         row.append(cell);
       });
       tableBody.append(row);
     }
+
     count.textContent = activityParticipants.length === 0
       ? "0 peserta — Belum ada peserta yang mengisi formulir"
       : `${activityParticipants.length} peserta mengirim formulir`;
@@ -270,6 +404,132 @@
       count.textContent = `${activityParticipants.length} peserta · Tidak ada yang cocok dengan pencarian`;
     }
     tableHead.closest("table").hidden = false;
+  }
+
+  function buildFingerprint(raw, peserta) {
+    return JSON.stringify({
+      status: raw.status,
+      count: peserta.length,
+      items: peserta.map((p) => [p.id || "", p.updated_at || p.created_at || "", p.data, p.signatures, Boolean(p.ktp)]),
+    });
+  }
+
+  async function fetchLatestData(id, isInitial = false) {
+    if (!isInitial && (document.hidden || isPrinting || ktpDialog?.open || statusDialog?.open)) {
+      return;
+    }
+    try {
+      const response = await fetch(`api/get-kegiatan.php?id=${encodeURIComponent(id)}&_t=${Date.now()}`, {
+        cache: "no-store",
+        credentials: "same-origin",
+      });
+      if (!response.ok) {
+        if (isInitial) unavailable.hidden = false;
+        return;
+      }
+
+      const result = await response.json();
+      if (result.status !== "success" || !result.kegiatan) {
+        if (isInitial) unavailable.hidden = false;
+        return;
+      }
+
+      const raw = result.kegiatan;
+      const peserta = Array.isArray(result.peserta) ? result.peserta : [];
+      const fingerprint = buildFingerprint(raw, peserta);
+
+      if (!isInitial && fingerprint === lastDataFingerprint) {
+        return;
+      }
+
+      const prevCount = activityParticipants.length;
+      lastDataFingerprint = fingerprint;
+      activity = {
+        id: String(raw.id),
+        status: raw.status,
+        selectedLists: Array.isArray(raw.jenis_daftar)
+          ? raw.jenis_daftar.filter((key) => Object.hasOwn(LISTS, key))
+          : [],
+        columns: raw.konfigurasi_kolom && typeof raw.konfigurasi_kolom === "object" ? raw.konfigurasi_kolom : {},
+        event: {
+          name: raw.nama_kegiatan,
+          date: raw.tanggal,
+          time: raw.waktu,
+          location: raw.tempat,
+        },
+      };
+
+      if (!activity.selectedLists.length) {
+        if (isInitial) unavailable.hidden = false;
+        return;
+      }
+
+      activityParticipants = peserta;
+      if (!activeList || !activity.selectedLists.includes(activeList)) {
+        activeList = activity.selectedLists[0];
+      }
+
+      renderActivityStatusControl();
+      renderEventInfo();
+      renderTabs();
+      renderTable();
+
+      if (isInitial) {
+        content.hidden = false;
+      } else if (peserta.length > prevCount) {
+        const diff = peserta.length - prevCount;
+        showStatusNotice(`+${diff} peserta baru masuk otomatis.`);
+      }
+    } catch (error) {
+      if (isInitial) {
+        console.error("Hasil kegiatan tidak dapat dibaca.", error);
+        unavailable.hidden = false;
+      }
+    }
+  }
+
+  function startRealtimeSync(id) {
+    if (pollTimer) window.clearInterval(pollTimer);
+    pollTimer = window.setInterval(() => fetchLatestData(id, false), 3000);
+
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden) fetchLatestData(id, false);
+    });
+
+    if ("BroadcastChannel" in window) {
+      const channel = new BroadcastChannel("absensi_kegiatan_sync");
+      channel.addEventListener("message", (event) => {
+        if (String(event.data?.kegiatan_id || "") === String(id)) {
+          fetchLatestData(id, false);
+        }
+      });
+    }
+
+    window.addEventListener("storage", (event) => {
+      if (event.key === "absensi.lastSyncSignal" && event.newValue) {
+        try {
+          const payload = JSON.parse(event.newValue);
+          if (String(payload.kegiatan_id || "") === String(id)) {
+            fetchLatestData(id, false);
+          }
+        } catch (_) {}
+      }
+    });
+  }
+
+  async function initialize() {
+    if (getStoredRole() !== "pegawai") {
+      window.location.replace("index.html");
+      return;
+    }
+    const id = new URLSearchParams(window.location.search).get("id");
+    if (!id) {
+      unavailable.hidden = false;
+      return;
+    }
+
+    await fetchLatestData(id, true);
+    startRealtimeSync(id);
   }
 
   function csvEscape(value) {
@@ -296,43 +556,6 @@
     link.download = `hasil-${slugify(activity.event?.name || "kegiatan")}-${activeList}.csv`;
     link.click();
     URL.revokeObjectURL(url);
-  }
-
-  function initialize() {
-    try {
-      if (localStorage.getItem("role") !== "pegawai") {
-        window.location.replace("index.html");
-        return;
-      }
-      const id = new URLSearchParams(window.location.search).get("id");
-      if (!id) {
-        unavailable.hidden = false;
-        return;
-      }
-      const activities = readJson("activities", []);
-      if (!Array.isArray(activities)) throw new TypeError("Format daftar kegiatan tidak valid.");
-      activity = activities.find((item) => item && String(item.id) === id);
-      if (!activity) {
-        unavailable.hidden = false;
-        return;
-      }
-      activity.selectedLists = Array.isArray(activity.selectedLists)
-        ? activity.selectedLists.filter((key) => Object.hasOwn(LISTS, key))
-        : [];
-      if (!activity.selectedLists.length) {
-        unavailable.hidden = false;
-        return;
-      }
-      activityParticipants = getParticipantsForActivity(id);
-      activeList = activity.selectedLists[0];
-      renderEventInfo();
-      renderTabs();
-      renderTable();
-      content.hidden = false;
-    } catch (error) {
-      console.error("Hasil kegiatan tidak dapat dibaca.", error);
-      unavailable.hidden = false;
-    }
   }
 
   tabs.addEventListener("click", (event) => {
@@ -366,11 +589,57 @@
     renderTable();
   });
   document.querySelector("#export-results").addEventListener("click", exportCsv);
-  document.querySelector("#print-results").addEventListener("click", () => window.print());
+  document.querySelector("#print-results").addEventListener("click", () => {
+    isPrinting = true;
+    applyColumnWidths();
+    window.print();
+  });
+  window.addEventListener("beforeprint", () => {
+    isPrinting = true;
+    applyColumnWidths();
+  });
+  window.addEventListener("afterprint", () => {
+    isPrinting = false;
+    applyColumnWidths();
+  });
+  statusButton.addEventListener("click", openStatusConfirmation);
+  document.querySelector("#cancel-activity-status").addEventListener("click", () => {
+    pendingStatus = "";
+    statusDialog.close();
+  });
+  document.querySelector("#confirm-activity-status").addEventListener("click", saveActivityStatus);
+
+  if (downloadKtpButton) {
+    downloadKtpButton.addEventListener("click", async (event) => {
+      event.preventDefault();
+      if (!currentKtpSrc) return;
+      try {
+        const res = await fetch(currentKtpSrc);
+        const blob = await res.blob();
+        const blobUrl = URL.createObjectURL(blob);
+        const tempLink = document.createElement("a");
+        tempLink.href = blobUrl;
+        tempLink.download = currentKtpFilename;
+        document.body.appendChild(tempLink);
+        tempLink.click();
+        tempLink.remove();
+        URL.revokeObjectURL(blobUrl);
+      } catch (err) {
+        console.error("Gagal mengunduh KTP:", err);
+      }
+    });
+  }
+
   document.querySelector("#close-ktp-dialog").addEventListener("click", () => {
     ktpDialog.close();
     ktpImage.removeAttribute("src");
+    currentKtpSrc = "";
+    if (downloadKtpButton) downloadKtpButton.removeAttribute("href");
   });
-  ktpDialog.addEventListener("close", () => ktpImage.removeAttribute("src"));
+  ktpDialog.addEventListener("close", () => {
+    ktpImage.removeAttribute("src");
+    currentKtpSrc = "";
+    if (downloadKtpButton) downloadKtpButton.removeAttribute("href");
+  });
   document.addEventListener("DOMContentLoaded", initialize);
 })();

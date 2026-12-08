@@ -781,6 +781,7 @@ button { cursor: pointer; }
 .activity-tag.souvenir { color: #7254bd; background: #f4f0ff; }
 .activity-tag.uang_saku { color: #328369; background: #edf8f3; }
 .activity-state { padding: 5px 8px; color: #328369; background: #edf8f3; border-radius: 12px; font-size: 9px; font-weight: 600; }
+.activity-state.is-ended { color: #6e7b8b; background: #eef1f5; }
 .activity-list-empty { padding: 33px 10px; color: #8796a9; font-size: 11px; text-align: center; }
 .activity-list-error { margin-bottom: 13px; padding: 10px 12px; color: #a23b46; background: #fff2f2; border: 1px solid #f6d8da; border-radius: 8px; font-size: 10px; }
 .activity-item-actions { display: flex; align-items: center; justify-content: flex-end; gap: 8px; }

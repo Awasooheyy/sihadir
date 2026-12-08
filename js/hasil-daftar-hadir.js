@@ -10,11 +10,6 @@
   const tableBody = document.querySelector("#attendance-body");
   const backLink = document.querySelector("#back-link");
 
-  function readJson(key, fallback) {
-    const raw = localStorage.getItem(key);
-    return raw === null ? fallback : JSON.parse(raw);
-  }
-
   function slugify(value) {
     return String(value).normalize("NFD").replace(/[\u0300-\u036f]/g, "")
       .toLocaleLowerCase("id").trim().replace(/[^a-z0-9]+/g, "_").replace(/^_|_$/g, "");
@@ -71,20 +66,6 @@
       result.unshift({ key: "row_number", label: "NO", number: true });
     }
     return result;
-  }
-
-  function getActivityParticipants(id) {
-    const key = `sosialisasi.participants.${encodeURIComponent(id)}`;
-    const saved = readJson(key, []);
-    if (!Array.isArray(saved)) throw new TypeError("Data peserta kegiatan tidak valid.");
-    const participants = saved.filter((participant) =>
-      participant && String(participant.eventId) === id);
-    const legacy = readJson("sosialisasi.participantData", null);
-    if (legacy && String(legacy.eventId) === id
-      && !participants.some((participant) => participant.id === legacy.id)) {
-      participants.push(legacy);
-    }
-    return participants;
   }
 
   function getValue(participant, column) {
@@ -152,7 +133,7 @@
     }
   }
 
-  function renderActivity(activity, id) {
+  function renderActivity(activity, participants) {
     const event = activity.event || {};
     const location = String(event.location || "");
     const locationLines = location.split(/\r?\n/);
@@ -167,12 +148,11 @@
     }
 
     const columns = getConfiguredColumns(activity);
-    const participants = getActivityParticipants(id);
     renderTable(columns, participants);
     form.hidden = false;
   }
 
-  function initialize() {
+  async function initialize() {
     try {
       if (localStorage.getItem("role") !== "pegawai") {
         window.location.replace("index.html");
@@ -186,14 +166,39 @@
       }
       backLink.href = `hasil-kegiatan.html?id=${encodeURIComponent(id)}`;
 
-      const activities = readJson("activities", []);
-      if (!Array.isArray(activities)) throw new TypeError("Format daftar kegiatan tidak valid.");
-      const activity = activities.find((item) => item && String(item.id) === id);
-      if (!activity || !Array.isArray(activity.selectedLists) || !activity.selectedLists.includes(LIST_KEY)) {
+      const response = await fetch(`api/get-kegiatan.php?id=${encodeURIComponent(id)}`, { cache: "no-store" });
+      if (!response.ok) {
         unavailable.hidden = false;
         return;
       }
-      renderActivity(activity, id);
+
+      const result = await response.json();
+      if (result.status !== "success" || !result.kegiatan) {
+        unavailable.hidden = false;
+        return;
+      }
+
+      const raw = result.kegiatan;
+      const selectedLists = Array.isArray(raw.jenis_daftar) ? raw.jenis_daftar : [];
+      if (!selectedLists.includes(LIST_KEY)) {
+        unavailable.hidden = false;
+        return;
+      }
+
+      const activity = {
+        id: String(raw.id),
+        selectedLists,
+        columns: raw.konfigurasi_kolom && typeof raw.konfigurasi_kolom === "object" ? raw.konfigurasi_kolom : {},
+        event: {
+          name: raw.nama_kegiatan,
+          date: raw.tanggal,
+          time: raw.waktu,
+          location: raw.tempat,
+        },
+      };
+
+      const participants = Array.isArray(result.peserta) ? result.peserta : [];
+      renderActivity(activity, participants);
     } catch (error) {
       console.error("Daftar hadir tidak dapat dibuka.", error);
       unavailable.hidden = false;

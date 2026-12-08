@@ -126,21 +126,86 @@ function setLoading(isLoading) {
   saveButton.classList.toggle("is-loading", isLoading);
 }
 
-saveButton.addEventListener("click", () => {
+// Proses mengirim data kegiatan ke backend PHP -> MySQL
+saveButton.addEventListener("click", async () => {
   saveError.hidden = true;
   saveError.textContent = "";
   setLoading(true);
-  window.setTimeout(() => {
-    try {
-      window.SosialisasiApp.createEvent();
-    } catch (error) {
-      console.error("Kegiatan tidak dapat disimpan.", error);
-      showSaveError(error.message || "Kegiatan tidak dapat disimpan. Coba lagi.");
-      setLoading(false);
-      return;
+
+  try {
+    const selectedLists = window.SosialisasiApp.getSelectedLists();
+    const eventData = window.SosialisasiApp.getEventData();
+
+    if (!selectedLists.length) {
+      throw new Error("Pilih setidaknya satu daftar sebelum menyimpan kegiatan.");
     }
+    if (!eventData.name || !eventData.date || !eventData.time || !eventData.location) {
+      throw new Error("Lengkapi informasi kegiatan sebelum menyimpan.");
+    }
+    if (selectedLists.includes("uang_saku")
+      && (!Number.isFinite(Number(eventData.allowanceAmount)) || Number(eventData.allowanceAmount) <= 0)) {
+      throw new Error("Tentukan nominal uang saku per peserta sebelum menyimpan kegiatan.");
+    }
+
+    // Menyiapkan konfigurasi kolom lengkap untuk setiap daftar yang dipilih
+    const konfigurasiKolom = {};
+    selectedLists.forEach((key) => {
+      if (Object.hasOwn(LISTS, key)) {
+        konfigurasiKolom[key] = getColumnEntries(key);
+      }
+    });
+    if (selectedLists.includes("uang_saku") && eventData.allowanceAmount !== "") {
+      konfigurasiKolom.nominal_uang_saku = Number(eventData.allowanceAmount);
+    }
+
+    // Paket data yang dikirim ke api/buat-kegiatan.php
+    const payload = {
+      nama_kegiatan: eventData.name,
+      tanggal: eventData.date,
+      waktu: eventData.time,
+      tempat: eventData.location,
+      jenis_daftar: selectedLists,
+      konfigurasi_kolom: konfigurasiKolom,
+    };
+
+    const response = await fetch("api/buat-kegiatan.php", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(payload),
+    });
+
+    const result = await response.json();
+
+    if (!response.ok || result.status !== "success") {
+      throw new Error(result.message || "Gagal menyimpan kegiatan ke database.");
+    }
+
+    // Simpan data ringkasan sementara agar halaman berhasil.html tetap tampil normal
+    const createdEvent = {
+      id: String(result.kegiatan_id),
+      selectedLists,
+      event: eventData,
+      columns: konfigurasiKolom,
+      status: "aktif",
+      createdAt: new Date().toISOString(),
+    };
+    localStorage.setItem("createdEvent", JSON.stringify(createdEvent));
+    localStorage.setItem("createdActivity", JSON.stringify(createdEvent));
+
+    const currentDraft = JSON.parse(localStorage.getItem(DRAFT_KEY)) || {};
+    currentDraft.created = true;
+    currentDraft.currentStep = "success";
+    currentDraft.activityId = String(result.kegiatan_id);
+    localStorage.setItem(DRAFT_KEY, JSON.stringify(currentDraft));
+
     window.location.href = "berhasil.html";
-  }, 350);
+  } catch (error) {
+    console.error("Kegiatan tidak dapat disimpan.", error);
+    showSaveError(error.message || "Kegiatan tidak dapat disimpan. Coba lagi.");
+    setLoading(false);
+  }
 });
 
 renderLists();

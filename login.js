@@ -7,7 +7,9 @@ const roleOptions = [...document.querySelectorAll("[data-login-role]")];
 const loginDescription = document.querySelector(".login-card-heading p");
 const loginTopLabel = document.querySelector(".login-top-label");
 const demoHint = document.querySelector("#demo-hint");
+const submitButton = form.querySelector('button[type="submit"]');
 let selectedRole = "pegawai";
+let isSubmitting = false;
 
 function selectRole(role) {
   selectedRole = role;
@@ -41,8 +43,10 @@ function clearLoginError() {
   passwordInput.removeAttribute("aria-invalid");
 }
 
-form.addEventListener("submit", (event) => {
+form.addEventListener("submit", async (event) => {
   event.preventDefault();
+  if (isSubmitting) return;
+
   const username = usernameInput.value.trim();
   const password = passwordInput.value;
 
@@ -52,25 +56,46 @@ form.addEventListener("submit", (event) => {
     return;
   }
 
-  const validCredentials = selectedRole === "pegawai"
-    ? username === "pegawai" && password === "pegawai123"
-    : username === "peserta" && password === "peserta123";
-  if (!validCredentials) {
-    showLoginError("Username atau password yang Anda masukkan tidak sesuai.");
-    passwordInput.focus();
-    passwordInput.select();
-    return;
-  }
+  isSubmitting = true;
+  submitButton.disabled = true;
+  submitButton.textContent = "Memproses...";
 
-  clearLoginError();
   try {
+    const response = await fetch("api/login.php", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        role: selectedRole,
+        username,
+        password,
+      }),
+    });
+
+    const result = await response.json();
+
+    if (!response.ok || result.status !== "success") {
+      showLoginError(result.message || "Username atau password yang Anda masukkan tidak sesuai.");
+      passwordInput.focus();
+      passwordInput.select();
+      return;
+    }
+
+    clearLoginError();
+    sessionStorage.setItem("role", selectedRole);
     localStorage.setItem("role", selectedRole);
+    if (result.user) {
+      localStorage.setItem("pegawaiUser", JSON.stringify(result.user));
+    }
+
+    window.location.href = selectedRole === "pegawai" ? "pilih-daftar.html" : "peserta/peserta.html";
   } catch (error) {
-    console.error("Role pengguna tidak dapat disimpan.", error);
-    showLoginError("Sesi tidak dapat disimpan. Aktifkan penyimpanan lokal pada browser Anda.");
-    return;
+    console.error("Login gagal diproses.", error);
+    showLoginError("Tidak dapat terhubung ke server. Pastikan Laragon aktif.");
+  } finally {
+    isSubmitting = false;
+    submitButton.disabled = false;
+    submitButton.textContent = "Masuk";
   }
-  window.location.href = selectedRole === "pegawai" ? "pilih-daftar.html" : "peserta/peserta.html";
 });
 
 roleOptions.forEach((option) => {

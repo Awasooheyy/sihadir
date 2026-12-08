@@ -9,24 +9,36 @@
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
     <link rel="stylesheet" href="peserta.css">
-    <script src="peserta.js" defer></script>
+    <script src="../js/app.js?v=7" defer></script>
+    <script src="peserta.js?v=7" defer></script>
   </head>
   <body>
     <header class="participant-header">
       <a class="participant-brand" href="peserta.html" aria-label="BPJS Ketenagakerjaan">
         <img src="../New Logo BPJS Ketenagakerjaan.png" alt="BPJS Ketenagakerjaan">
       </a>
-      <div class="participant-account" aria-label="Anda masuk sebagai Peserta">
-        <svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8ZM4.75 20a7.25 7.25 0 0 1 14.5 0" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg>
-        <span>Peserta</span>
-        <svg class="account-chevron" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="m7 10 5 5 5-5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      <div class="participant-account-wrap" style="position: relative;">
+        <button class="participant-account" id="participant-account-toggle" type="button" aria-expanded="false" aria-label="Menu akun Peserta" style="cursor: pointer; font: inherit;">
+          <svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8ZM4.75 20a7.25 7.25 0 0 1 14.5 0" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg>
+          <span>Peserta</span>
+          <svg class="account-chevron" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="m7 10 5 5 5-5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        </button>
+
+        <div id="participant-account-menu" hidden style="position: absolute; right: 0; top: calc(100% + 8px); min-width: 215px; background: #ffffff; border: 1px solid #dbe6f3; border-radius: 12px; box-shadow: 0 10px 25px rgba(15, 23, 42, 0.12); padding: 6px; z-index: 50;">
+          <button id="participant-switch-pegawai" type="button" style="width: 100%; display: flex; align-items: center; gap: 8px; padding: 9px 12px; border: 0; background: transparent; border-radius: 8px; color: #0f172a; font-size: 0.875rem; font-weight: 500; cursor: pointer; text-align: left;">
+            <span>Beralih ke Login Pegawai</span>
+          </button>
+          <button id="participant-logout" type="button" style="width: 100%; display: flex; align-items: center; gap: 8px; padding: 9px 12px; border: 0; background: transparent; border-radius: 8px; color: #dc2626; font-size: 0.875rem; font-weight: 600; cursor: pointer; text-align: left;">
+            <span>Keluar (Logout)</span>
+          </button>
+        </div>
       </div>
     </header>
 
     <main class="participant-main">
       <div class="unavailable-state" id="unavailable-state" role="status" hidden>
         <span class="unavailable-icon" aria-hidden="true">
-          <svg viewBox="0 0 24 24" fill="none"><path d="M12 8v4m0 4h.01M10.3 3.9 2.7 17.1A2 2 0 0 0 4.4 20h15.2a2 2 0 0 0 1.7-2.9L13.7 3.9a2 2 0 0 0-3.4 0Z" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          <svg viewBox="0 0 24 24" fill="none"><rect x="3.5" y="5" width="17" height="16" rx="2.5" stroke="currentColor" stroke-width="1.7"/><path d="M7.5 3v4m9-4v4M3.5 9h17M8 13h3m-3 4h3m3-4h2" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg>
         </span>
         <h1>Kegiatan tidak tersedia</h1>
         <p>Data kegiatan belum tersedia atau sudah tidak dapat diakses.</p>

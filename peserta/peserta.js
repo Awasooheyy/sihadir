@@ -2,10 +2,11 @@
   "use strict";
 
   const STORAGE = {
-    draft: "sosialisasi.employeeDraft",
-    columns: "columns",
-    createdEvent: "createdEvent",
     participant: "sosialisasi.participantData",
+  };
+  const API = {
+    getActiveEvent: "../api/get-kegiatan-aktif.php",
+    saveParticipant: "../api/simpan-peserta.php",
   };
   const LISTS = {
     hadir: { label: "Daftar Hadir", color: "attendance" },
@@ -37,7 +38,9 @@
   };
   const SIGNATURE_LABELS = ["Tanda Tangan", "Tanda Tangan Daftar Hadir", "Tanda Tangan Suvenir", "Tanda Tangan Uang Saku"];
   const MAX_FILE_SIZE = 2 * 1024 * 1024;
+  const SINGLE_SIGNATURE_KEY = "utama";
 
+  let allActiveEvents = [];
   let employeeDraft = null;
   let selectedLists = [];
   let participantFields = [];
@@ -46,6 +49,7 @@
   let ktpDataUrl = "";
   let previewUrl = "";
   let isSubmitting = false;
+  let activityAvailable = false;
 
   const content = document.querySelector("#participant-content");
   const unavailableState = document.querySelector("#unavailable-state");
@@ -60,51 +64,209 @@
   const uploadArea = document.querySelector("#upload-area");
   const uploadError = document.querySelector("#ktp-error");
 
-  function parseJson(value) {
-    if (typeof value !== "string") return null;
-    try {
-      return JSON.parse(value);
-    } catch (error) {
-      console.error("Konfigurasi kegiatan tidak berformat JSON yang valid.", error);
-      return null;
+  function getStoredRole() {
+    const role = sessionStorage.getItem("role") || localStorage.getItem("role");
+    if (role) {
+      try {
+        sessionStorage.setItem("role", role);
+      } catch (_) {}
     }
+    return role;
   }
 
-  function loadEmployeeDraft() {
-    const rawDraft = localStorage.getItem(STORAGE.draft);
-    if (!rawDraft) return null;
-    const draft = parseJson(rawDraft);
-    if (!draft || typeof draft !== "object" || Array.isArray(draft)) return null;
-    const requestedId = new URLSearchParams(window.location.search).get("id") || draft.activityId;
-    if (requestedId == null || String(requestedId).trim() === "") return null;
+  function logoutToLogin() {
+    try {
+      sessionStorage.removeItem("role");
+      if (localStorage.getItem("role") === "peserta") {
+        localStorage.removeItem("role");
+      }
+    } catch (_) {}
+    window.location.href = "../index.html";
+  }
 
-    const activities = parseJson(localStorage.getItem("activities")) || [];
-    if (!Array.isArray(activities)) return null;
-    const activity = activities.find((item) => item && String(item.id) === String(requestedId))
-      || (() => {
-        const current = parseJson(localStorage.getItem(STORAGE.createdEvent));
-        return current && String(current.id) === String(requestedId) ? current : null;
-      })();
-    if (!activity) return null;
+  function setupAccountMenu() {
+    const toggle = document.querySelector("#participant-account-toggle");
+    const menu = document.querySelector("#participant-account-menu");
+    const switchBtn = document.querySelector("#participant-switch-pegawai");
+    const logoutBtn = document.querySelector("#participant-logout");
+    if (!toggle || !menu) return;
 
-    const lists = Array.isArray(activity.selectedLists)
-      ? [...new Set(activity.selectedLists.filter((key) => Object.hasOwn(LISTS, key)))]
+    toggle.addEventListener("click", (event) => {
+      event.stopPropagation();
+      const willOpen = menu.hidden;
+      menu.hidden = !willOpen;
+      toggle.setAttribute("aria-expanded", String(willOpen));
+    });
+
+    document.addEventListener("click", (event) => {
+      if (!event.target.closest(".participant-account-wrap")) {
+        menu.hidden = true;
+        toggle.setAttribute("aria-expanded", "false");
+      }
+    });
+
+    switchBtn?.addEventListener("click", logoutToLogin);
+    logoutBtn?.addEventListener("click", logoutToLogin);
+  }
+
+  function notifyDashboardSync(kegiatanId) {
+    try {
+      if ("BroadcastChannel" in window) {
+        const channel = new BroadcastChannel("absensi_kegiatan_sync");
+        channel.postMessage({
+          type: "PESERTA_BARU",
+          kegiatan_id: String(kegiatanId),
+          timestamp: Date.now(),
+        });
+        channel.close();
+      }
+      localStorage.setItem(
+        "absensi.lastSyncSignal",
+        JSON.stringify({ kegiatan_id: String(kegiatanId), timestamp: Date.now() })
+      );
+    } catch (_) {}
+  }
+
+  function mapRawKegiatan(kegiatan) {
+    const lists = Array.isArray(kegiatan.jenis_daftar)
+      ? [...new Set(kegiatan.jenis_daftar.filter((key) => Object.hasOwn(LISTS, key)))]
       : [];
-    const event = activity.event || {};
-    if (!lists.length || !event || typeof event !== "object" || !event.name) return null;
+
+    const columns = kegiatan.konfigurasi_kolom && typeof kegiatan.konfigurasi_kolom === "object"
+      ? kegiatan.konfigurasi_kolom
+      : {};
+
+    const eventInfo = {
+      name: kegiatan.nama_kegiatan || "",
+      date: kegiatan.tanggal || "",
+      time: kegiatan.waktu || "",
+      location: kegiatan.tempat || "",
+      allowanceAmount: columns.nominal_uang_saku ?? "",
+    };
+
+    if (!lists.length || !eventInfo.name) return null;
+
     return {
-      ...draft,
-      activityId: String(activity.id),
+      activityId: String(kegiatan.id),
       selectedLists: lists,
-      eventInfo: event,
-      columns: activity.columns || {},
-      event,
+      eventInfo,
+      columns,
+      event: eventInfo,
     };
   }
 
-  function showUnavailable() {
+  async function loadActiveEventFromDatabase() {
+    const requestedId = new URLSearchParams(window.location.search).get("id");
+    const url = requestedId
+      ? `${API.getActiveEvent}?id=${encodeURIComponent(requestedId)}`
+      : API.getActiveEvent;
+
+    const response = await fetch(url, { cache: "no-store" });
+    if (!response.ok) {
+      throw new Error("Gagal terhubung ke server untuk memuat kegiatan.");
+    }
+
+    const result = await response.json();
+    if (result.status === "empty") {
+      return { activity: null, reason: "none-active" };
+    }
+    if (result.status === "ended") {
+      return { activity: null, reason: "ended" };
+    }
+    if (result.status === "not_found" || result.status !== "success" || !result.kegiatan) {
+      return { activity: null, reason: "not-found" };
+    }
+
+    allActiveEvents = Array.isArray(result.kegiatan_list)
+      ? result.kegiatan_list.map(mapRawKegiatan).filter(Boolean)
+      : [];
+
+    const mapped = mapRawKegiatan(result.kegiatan);
+    if (!mapped) {
+      return { activity: null, reason: "not-found" };
+    }
+
+    return {
+      activity: mapped,
+      allowSwitch: !requestedId && allActiveEvents.length > 1,
+    };
+  }
+
+  function renderEventSwitcher() {
+    const existing = document.querySelector("#multi-event-switcher");
+    if (existing) existing.remove();
+
+    const requestedId = new URLSearchParams(window.location.search).get("id");
+    if (requestedId || allActiveEvents.length <= 1) return;
+
+    const box = document.createElement("div");
+    box.id = "multi-event-switcher";
+    box.style.marginBottom = "16px";
+    box.style.padding = "12px 14px";
+    box.style.borderRadius = "10px";
+    box.style.background = "#eff6ff";
+    box.style.border = "1px solid #bfdbfe";
+
+    const label = document.createElement("label");
+    label.htmlFor = "active-event-select";
+    label.style.display = "block";
+    label.style.fontWeight = "600";
+    label.style.fontSize = "0.9rem";
+    label.style.color = "#1e3a8a";
+    label.style.marginBottom = "6px";
+    label.textContent = `Terdapat ${allActiveEvents.length} kegiatan aktif. Pilih kegiatan yang Anda ikuti:`;
+
+    const select = document.createElement("select");
+    select.id = "active-event-select";
+    select.style.width = "100%";
+    select.style.padding = "8px 10px";
+    select.style.borderRadius = "8px";
+    select.style.border = "1px solid #93c5fd";
+    select.style.background = "#ffffff";
+    select.style.fontSize = "0.95rem";
+
+    allActiveEvents.forEach((item) => {
+      const opt = document.createElement("option");
+      opt.value = item.activityId;
+      opt.textContent = `${item.eventInfo.name} (${formatEventDate(item.eventInfo.date)})`;
+      if (item.activityId === employeeDraft.activityId) {
+        opt.selected = true;
+      }
+      select.append(opt);
+    });
+
+    select.addEventListener("change", () => {
+      const chosen = allActiveEvents.find((item) => item.activityId === select.value);
+      if (!chosen) return;
+      employeeDraft = chosen;
+      selectedLists = employeeDraft.selectedLists;
+      formMessage.hidden = true;
+      renderEventInfo();
+      renderParticipantFields();
+      renderSignatureCards();
+    });
+
+    box.append(label, select);
+    eventDetails.parentNode.insertBefore(box, eventDetails);
+  }
+
+  function showUnavailable(reason = "not-found") {
+    const heading = unavailableState.querySelector("h1");
+    const description = unavailableState.querySelector("p");
+    if (reason === "none-active") {
+      heading.textContent = "Tidak Ada Kegiatan Aktif";
+      description.textContent = "Saat ini belum ada kegiatan sosialisasi yang tersedia. Silakan kembali lagi nanti.";
+    } else if (reason === "ended") {
+      heading.textContent = "Kegiatan Telah Berakhir";
+      description.textContent = "Kegiatan ini telah berakhir. Anda tidak dapat mengirim formulir.";
+    } else {
+      heading.textContent = "Kegiatan tidak tersedia";
+      description.textContent = "Kegiatan yang dipilih tidak tersedia. Data tidak dapat dikirim.";
+    }
     unavailableState.hidden = false;
     content.hidden = true;
+    activityAvailable = false;
+    submitButton.disabled = true;
   }
 
   function formatEventDate(dateValue) {
@@ -209,12 +371,6 @@
     const storedColumns = employeeDraft.columns;
     const storedForList = storedColumns && Array.isArray(storedColumns[listKey]) ? storedColumns[listKey] : null;
     if (storedForList?.length) return storedForList;
-
-    const draftForList = employeeDraft.columns?.[listKey];
-    if (Array.isArray(draftForList) && draftForList.length) {
-      const names = draftForList.map((column) => typeof column === "string" ? column : column?.name || column?.label);
-      return [...DEFAULT_COLUMNS[listKey], ...names.filter(Boolean)];
-    }
     return DEFAULT_COLUMNS[listKey];
   }
 
@@ -285,13 +441,6 @@
           option.textContent = optionName;
           input.append(option);
         });
-        if (!field.options.length) {
-          const noOptions = document.createElement("option");
-          noOptions.value = "";
-          noOptions.textContent = "Pilihan bank belum diatur pegawai";
-          noOptions.disabled = true;
-          input.append(noOptions);
-        }
       } else {
         input.type = field.type;
         input.placeholder = field.placeholder;
@@ -340,58 +489,71 @@
     fixedAllowance.append(label, value, note);
   }
 
-  function signatureIcon(listKey) {
-    if (listKey === "souvenir") return iconSvg("gift");
-    if (listKey === "uang_saku") return iconSvg("money");
-    return iconSvg("group");
-  }
-
   function renderSignatureCards() {
     signatureCanvases = {};
     signaturesContainer.replaceChildren();
-    selectedLists.forEach((listKey) => {
-      const config = LISTS[listKey];
-      if (!config) return;
-      const card = document.createElement("section");
-      card.className = `signature-card ${config.color}`;
-      card.dataset.signatureCard = listKey;
-      const heading = document.createElement("div");
-      heading.className = "signature-card-heading";
-      const icon = document.createElement("span");
-      icon.className = "signature-icon";
-      icon.innerHTML = signatureIcon(listKey);
-      const title = document.createElement("h3");
-      title.textContent = config.label;
-      heading.append(icon, title);
 
-      const wrap = document.createElement("div");
-      wrap.className = "signature-canvas-wrap";
-      const canvas = document.createElement("canvas");
-      canvas.className = "signature-canvas";
-      canvas.dataset.signature = listKey;
-      canvas.setAttribute("aria-label", `Area tanda tangan ${config.label}`);
-      canvas.setAttribute("role", "img");
-      const placeholder = document.createElement("div");
-      placeholder.className = "signature-placeholder";
-      placeholder.innerHTML = `${iconSvg("pen")}<span>Tanda tangan di sini</span>`;
-      wrap.append(canvas, placeholder);
+    const listNames = selectedLists
+      .map((key) => LISTS[key]?.label)
+      .filter(Boolean)
+      .join(", ");
 
-      const error = document.createElement("p");
-      error.className = "signature-error";
-      error.dataset.signatureError = listKey;
-      error.hidden = true;
-      const clear = document.createElement("button");
-      clear.className = "signature-clear";
-      clear.type = "button";
-      clear.dataset.clearSignature = listKey;
-      clear.innerHTML = `${iconSvg("trash")}<span>Hapus TTD</span>`;
-      card.append(heading, wrap, error, clear);
-      signaturesContainer.append(card);
-      signatureCanvases[listKey] = { canvas, card, strokes: [], currentStroke: null };
-      setupSignatureCanvas(listKey);
-    });
-    signaturesContainer.style.maxWidth = selectedLists.length === 1 ? "360px" : selectedLists.length === 2 ? "740px" : "";
-    signaturesContainer.style.marginInline = selectedLists.length < 3 ? "auto" : "";
+    const card = document.createElement("section");
+    card.className = "signature-card attendance";
+    card.dataset.signatureCard = SINGLE_SIGNATURE_KEY;
+
+    const heading = document.createElement("div");
+    heading.className = "signature-card-heading";
+    const icon = document.createElement("span");
+    icon.className = "signature-icon";
+    icon.innerHTML = iconSvg("pen");
+    const title = document.createElement("h3");
+    title.textContent = "Tanda Tangan Peserta";
+    heading.append(icon, title);
+
+    if (listNames) {
+      const scopeNote = document.createElement("p");
+      scopeNote.style.margin = "0 0 10px";
+      scopeNote.style.fontSize = "0.82rem";
+      scopeNote.style.color = "#475569";
+      scopeNote.textContent = `Otomatis berlaku untuk: ${listNames}`;
+      card.append(heading, scopeNote);
+    } else {
+      card.append(heading);
+    }
+
+    const wrap = document.createElement("div");
+    wrap.className = "signature-canvas-wrap";
+    const canvas = document.createElement("canvas");
+    canvas.className = "signature-canvas";
+    canvas.dataset.signature = SINGLE_SIGNATURE_KEY;
+    canvas.setAttribute("aria-label", "Area tanda tangan peserta");
+    canvas.setAttribute("role", "img");
+    const placeholder = document.createElement("div");
+    placeholder.className = "signature-placeholder";
+    placeholder.innerHTML = `${iconSvg("pen")}<span>Tanda tangan di sini</span>`;
+    wrap.append(canvas, placeholder);
+
+    const error = document.createElement("p");
+    error.className = "signature-error";
+    error.dataset.signatureError = SINGLE_SIGNATURE_KEY;
+    error.hidden = true;
+
+    const clear = document.createElement("button");
+    clear.className = "signature-clear";
+    clear.type = "button";
+    clear.dataset.clearSignature = SINGLE_SIGNATURE_KEY;
+    clear.innerHTML = `${iconSvg("trash")}<span>Hapus TTD</span>`;
+
+    card.append(wrap, error, clear);
+    signaturesContainer.append(card);
+
+    signatureCanvases[SINGLE_SIGNATURE_KEY] = { canvas, card, strokes: [], currentStroke: null };
+    setupSignatureCanvas(SINGLE_SIGNATURE_KEY);
+
+    signaturesContainer.style.display = "block";
+    signaturesContainer.style.maxWidth = "440px";
+    signaturesContainer.style.marginInline = "auto";
   }
 
   function setupSignatureCanvas(listKey) {
@@ -413,8 +575,8 @@
       }
       context.setTransform(ratio, 0, 0, ratio, 0, 0);
       context.clearRect(0, 0, rect.width, rect.height);
-      context.strokeStyle = "#174a8b";
-      context.lineWidth = 2;
+      context.strokeStyle = "#000000";
+      context.lineWidth = 4.8;
       context.lineCap = "round";
       context.lineJoin = "round";
       state.strokes.forEach((stroke) => drawStroke(context, stroke, rect.width, rect.height));
@@ -626,16 +788,14 @@
       }
     });
 
-    selectedLists.forEach((listKey) => {
-      const signature = signatureCanvases[listKey];
-      const error = signaturesContainer.querySelector(`[data-signature-error="${listKey}"]`);
-      const invalid = !signature || signature.strokes.length === 0;
-      if (error) {
-        error.textContent = invalid ? `Tanda tangan ${LISTS[listKey].label} wajib diisi.` : "";
-        error.hidden = !invalid;
-      }
-      if (invalid) valid = false;
-    });
+    const signature = signatureCanvases[SINGLE_SIGNATURE_KEY];
+    const sigError = signaturesContainer.querySelector(`[data-signature-error="${SINGLE_SIGNATURE_KEY}"]`);
+    const sigInvalid = !signature || signature.strokes.length === 0;
+    if (sigError) {
+      sigError.textContent = sigInvalid ? "Tanda tangan peserta wajib diisi." : "";
+      sigError.hidden = !sigInvalid;
+    }
+    if (sigInvalid) valid = false;
 
     if (selectedLists.includes("uang_saku") && getFixedAllowance() === null) {
       fixedAllowance.classList.add("is-missing");
@@ -663,11 +823,14 @@
     if (selectedLists.includes("uang_saku") && allowance !== null) {
       data.nominal_uang_saku = allowance;
     }
+
     const signatures = {};
+    const mainCanvas = signatureCanvases[SINGLE_SIGNATURE_KEY]?.canvas;
+    const signatureDataUrl = mainCanvas ? mainCanvas.toDataURL("image/png") : "";
     selectedLists.forEach((listKey) => {
-      const canvas = signatureCanvases[listKey]?.canvas;
-      if (canvas) signatures[listKey] = canvas.toDataURL("image/png");
+      if (signatureDataUrl) signatures[listKey] = signatureDataUrl;
     });
+
     return { data, signatures };
   }
 
@@ -691,35 +854,9 @@
     });
   }
 
-  function saveParticipantData(participant) {
-    if (!participant.eventId) {
-      throw new Error("ID kegiatan tidak tersedia untuk pengiriman peserta.");
-    }
-
-    const eventKey = `sosialisasi.participants.${encodeURIComponent(participant.eventId)}`;
-    const rawParticipants = localStorage.getItem(eventKey);
-    const participants = rawParticipants === null ? [] : JSON.parse(rawParticipants);
-    if (!Array.isArray(participants)) {
-      throw new TypeError("Format penyimpanan peserta untuk kegiatan ini tidak valid.");
-    }
-
-    const previousLatest = localStorage.getItem(STORAGE.participant);
-    localStorage.setItem(eventKey, JSON.stringify([...participants, participant]));
-    try {
-      // Keep the existing single-record key for the participant success page and older clients.
-      localStorage.setItem(STORAGE.participant, JSON.stringify(participant));
-    } catch (error) {
-      if (rawParticipants === null) localStorage.removeItem(eventKey);
-      else localStorage.setItem(eventKey, rawParticipants);
-      if (previousLatest === null) localStorage.removeItem(STORAGE.participant);
-      else localStorage.setItem(STORAGE.participant, previousLatest);
-      throw error;
-    }
-  }
-
   function setSubmitting(submitting) {
     isSubmitting = submitting;
-    submitButton.disabled = submitting;
+    submitButton.disabled = submitting || !activityAvailable;
     submitButton.setAttribute("aria-busy", String(submitting));
     submitButton.querySelector("span").textContent = submitting ? "Mengirim..." : "Kirim Data";
   }
@@ -732,9 +869,10 @@
   function setupForm() {
     form.addEventListener("submit", async (event) => {
       event.preventDefault();
-      if (isSubmitting) return;
+      if (isSubmitting || !activityAvailable || !employeeDraft?.activityId) return;
       formMessage.hidden = true;
       formMessage.textContent = "";
+
       if (!validateParticipantForm()) {
         showFormError(selectedLists.includes("uang_saku") && getFixedAllowance() === null
           ? "Nominal Uang Saku belum ditentukan pegawai. Minta pegawai melengkapi informasi kegiatan."
@@ -745,46 +883,85 @@
       setSubmitting(true);
       try {
         const { data, signatures } = collectParticipantData();
-        if (ktpFile) ktpDataUrl = await readFileAsDataUrl(ktpFile);
+
+        const formData = new FormData();
+        formData.append("kegiatan_id", String(employeeDraft.activityId));
+        formData.append("data_peserta", JSON.stringify(data));
+        formData.append("tanda_tangan", JSON.stringify(signatures));
+        if (ktpFile) {
+          formData.append("ktp", ktpFile);
+        }
+
+        const response = await fetch(API.saveParticipant, {
+          method: "POST",
+          body: formData,
+        });
+
+        const result = await response.json();
+
+        if (!response.ok || result.status !== "success") {
+          throw new Error(result.message || "Data peserta gagal disimpan ke database.");
+        }
+
+        // Kirim sinyal langsung ke dashboard pegawai agar otomatis update tanpa refresh
+        notifyDashboardSync(employeeDraft.activityId);
+
+        if (ktpFile) {
+          try {
+            ktpDataUrl = await readFileAsDataUrl(ktpFile);
+          } catch (_) {
+            ktpDataUrl = "";
+          }
+        }
         const participant = {
-          id: `participant-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`,
+          id: String(result.peserta_id),
           eventId: String(employeeDraft.activityId),
+          eventInfo: employeeDraft.eventInfo,
+          selectedLists,
           data,
           signatures,
+          ktpPath: result.ktp_path || null,
           submittedAt: new Date().toISOString(),
         };
         if (ktpDataUrl) participant.ktp = ktpDataUrl;
-        saveParticipantData(participant);
+        localStorage.setItem(STORAGE.participant, JSON.stringify(participant));
+
         window.location.href = "peserta-berhasil.html";
       } catch (error) {
         console.error("Data peserta tidak dapat disimpan.", error);
-        showFormError("Data belum berhasil dikirim. Pastikan penyimpanan browser tersedia, lalu coba lagi.");
+        showFormError(error.message || "Data belum berhasil dikirim. Periksa koneksi server, lalu coba lagi.");
         setSubmitting(false);
       }
     });
+
     document.querySelector("#back-button").addEventListener("click", () => {
       if (window.history.length > 1) window.history.back();
-      else showFormError("Halaman sebelumnya tidak tersedia.");
+      else window.location.href = "../index.html";
     });
     document.querySelector("#unavailable-back").addEventListener("click", () => {
       if (window.history.length > 1) window.history.back();
+      else window.location.href = "../index.html";
     });
   }
 
-  function initialize() {
+  async function initialize() {
     try {
-      if (localStorage.getItem("role") !== "peserta") {
+      setupAccountMenu();
+      if (getStoredRole() !== "peserta") {
         window.location.replace("../index.html");
         return;
       }
-      employeeDraft = loadEmployeeDraft();
-      if (!employeeDraft) {
-        showUnavailable();
+      const selection = await loadActiveEventFromDatabase();
+      if (!selection.activity) {
+        showUnavailable(selection.reason);
         return;
       }
+      employeeDraft = selection.activity;
       selectedLists = employeeDraft.selectedLists;
+      activityAvailable = true;
       content.hidden = false;
       unavailableState.hidden = true;
+      renderEventSwitcher();
       renderEventInfo();
       renderParticipantFields();
       renderSignatureCards();

@@ -37,26 +37,61 @@ function renderActivity(activity) {
   }
 }
 
-try {
-  const activity = JSON.parse(localStorage.getItem("createdEvent"))
-    || JSON.parse(localStorage.getItem("createdActivity"));
-  if (activity && typeof activity === "object" && activity.event) {
-    renderActivity(activity);
-  } else {
-    const selectedLists = window.SosialisasiApp.getSelectedLists();
-    const event = window.SosialisasiApp.getEventData();
-    const destination = localStorage.getItem("role") !== "pegawai"
-      ? "index.html"
-      : !selectedLists.length
-        ? "pilih-daftar.html"
-        : event.name
-          ? "konfirmasi.html"
-          : "informasi-kegiatan.html";
-    window.location.replace(destination);
+async function initializeSuccessPage() {
+  try {
+    if (localStorage.getItem("role") !== "pegawai") {
+      window.location.replace("index.html");
+      return;
+    }
+
+    const requestedId = new URLSearchParams(window.location.search).get("id");
+    const localCreated = JSON.parse(localStorage.getItem("createdEvent") || "null")
+      || JSON.parse(localStorage.getItem("createdActivity") || "null");
+    const targetId = requestedId || localCreated?.id || "";
+
+    const apiUrl = targetId
+      ? `api/get-kegiatan.php?id=${encodeURIComponent(String(targetId))}`
+      : "api/get-kegiatan.php";
+
+    const response = await fetch(apiUrl, { cache: "no-store" });
+    if (!response.ok) {
+      throw new Error("Gagal memuat detail kegiatan dari server.");
+    }
+
+    const result = await response.json();
+    const raw = Array.isArray(result.kegiatan) ? result.kegiatan[0] : result.kegiatan;
+
+    if (result.status === "success" && raw) {
+      renderActivity({
+        id: String(raw.id),
+        selectedLists: Array.isArray(raw.jenis_daftar) ? raw.jenis_daftar : [],
+        event: {
+          name: raw.nama_kegiatan,
+          date: raw.tanggal,
+          time: raw.waktu,
+          location: raw.tempat,
+        },
+      });
+      return;
+    }
+
+    // Fallback jika kegiatan belum ditemukan di database
+    if (localCreated && typeof localCreated === "object" && localCreated.event) {
+      renderActivity(localCreated);
+      return;
+    }
+
+    window.location.replace("daftar-kegiatan.html");
+  } catch (error) {
+    console.error("Data kegiatan tidak dapat dimuat.", error);
+    const fallback = JSON.parse(localStorage.getItem("createdEvent") || "null");
+    if (fallback?.event) {
+      renderActivity(fallback);
+    }
   }
-} catch (error) {
-  console.error("Data kegiatan tersimpan tidak dapat dibaca.", error);
 }
+
+document.addEventListener("DOMContentLoaded", initializeSuccessPage);
 
 document.querySelector("#new-event-button").addEventListener("click", () => {
   try {
